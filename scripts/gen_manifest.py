@@ -4,12 +4,24 @@
 Hashes come from the hosts' own metadata (Hugging Face LFS oid, GitHub release asset digest);
 small files without published hashes are downloaded and hashed. Standard library only.
 Run:  python scripts/gen_manifest.py
-Bump LLAMA_TAG or a repo/file below, rerun, commit the new manifest.
+Bump LLAMA_TAG or a revision in HF_REV below, rerun, commit the new manifest.
+
+Every URL must be immutable: installed apps carry fixed sizes and hashes, so if a host replaces the
+file behind a moving URL (a "main" branch, or k2-fsa's rolling release tags) every new install breaks.
 """
 import hashlib, json, sys, urllib.request
 from pathlib import Path
 
 LLAMA_TAG = "b12438"  # pinned llama.cpp release (the "latest" tag is not reliable)
+# Exact commit per Hugging Face repo. Never "main".
+HF_REV = {
+    "csukuangfj/sherpa-onnx-nemo-parakeet-tdt-0.6b-v3-int8": "ed5d745623472f97cfc2e6c2916ee248798fc5a8",
+    "tencent/Hy-MT2-1.8B-GGUF": "6c541cd9ceb0f6ae60efb2c29fb597a498203db1",
+    "unsloth/Qwen3.5-2B-GGUF": "f6d5376be1edb4d416d56da11e5397a961aca8ae",
+    "unsloth/Qwen3.5-4B-GGUF": "e87f176479d0855a907a41277aca2f8ee7a09523",
+    "bitsydarel/wespeaker-onnx": "4372ee168149184719cafb50c75f32bd9d9688b1",
+    "R4kSo1997/sherpa-onnx-silero-vad-v5": "4a6e5a75370a3ca741c950f8feda0dbed11c18ac",
+}
 OUT = Path(__file__).resolve().parent.parent / "resources" / "manifest.json"
 
 
@@ -33,10 +45,11 @@ _hf_cache = {}
 
 
 def hf_file(repo, path):
+    rev = HF_REV[repo]
     if repo not in _hf_cache:
-        _hf_cache[repo] = {s["rfilename"]: s for s in get_json(f"https://huggingface.co/api/models/{repo}?blobs=true")["siblings"]}
+        _hf_cache[repo] = {s["rfilename"]: s for s in get_json(f"https://huggingface.co/api/models/{repo}/revision/{rev}?blobs=true")["siblings"]}
     s = _hf_cache[repo][path]
-    url = f"https://huggingface.co/{repo}/resolve/main/{path}"
+    url = f"https://huggingface.co/{repo}/resolve/{rev}/{path}"
     sha = (s.get("lfs") or {}).get("sha256")
     size = s.get("size")
     if not sha:  # small non-LFS file: hash it ourselves
@@ -69,10 +82,10 @@ def main():
              "Transcribes 25 European languages, including Italian, English and French. Runs on the CPU.", "CC-BY-4.0 (NVIDIA)",
              [hf_file(parakeet, f) for f in ("encoder.int8.onnx", "decoder.int8.onnx", "joiner.int8.onnx", "tokens.txt")]),
         item("vad-silero", "vad", "Voice activity - Silero VAD", "Finds where people are speaking.", "MIT",
-             [gh_asset("k2-fsa/sherpa-onnx", "asr-models", "silero_vad.onnx")]),
+             [hf_file("R4kSo1997/sherpa-onnx-silero-vad-v5", "silero_vad.onnx")]),
         item("spk-wespeaker-resnet34", "speaker", "Speaker recognition - WeSpeaker ResNet34",
              "Tells voices apart so each person gets their own label.", "Apache-2.0",
-             [gh_asset("k2-fsa/sherpa-onnx", "speaker-recongition-models", "wespeaker_en_voxceleb_resnet34.onnx")]),
+             [hf_file("bitsydarel/wespeaker-onnx", "wespeaker_en_voxceleb_resnet34.onnx")]),
         item("mt-hy-mt2-1.8b-q4km", "translate", "Translation - Hy-MT2 1.8B (Q4_K_M)",
              "Live translation between 33 languages. Loaded only while translation is on.", "Apache-2.0 (Tencent)",
              [hf_file("tencent/Hy-MT2-1.8B-GGUF", "Hy-MT2-1.8B-Q4_K_M.gguf")]),

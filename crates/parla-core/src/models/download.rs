@@ -106,56 +106,114 @@ fn verify(p: &Path, spec: &FileSpec) -> Result<()> {
     Ok(())
 }
 
-/// Downloads one file to `dest` with resume (`dest.part`), progress and cancellation.
+/// Attempts in a row that bring no new bytes before giving up. Any progress resets the count, so a
+/// slow or flaky line still finishes a large file.
+const MAX_STALLED: u32 = 6;
+/// Longest silence on the connection before it counts as dropped.
+const STALL_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// Partial download of `dest`. The expected hash is in the name, so an app update that pins another
+/// version of the file never resumes from (and mixes in) the old version's bytes.
+fn part_path(dest: &Path, spec: &FileSpec) -> PathBuf {
+    let tag: String = spec.sha256.as_deref().unwrap_or("nohash").chars().take(12).collect();
+    dest.with_file_name(format!("{}.{tag}.part", spec.name))
+}
+
+/// Why one attempt ended early.
+enum Failure {
+    /// Network trouble: worth another try from where it stopped.
+    Retry(anyhow::Error),
+    Fatal(anyhow::Error),
+}
+
+impl<E: Into<anyhow::Error>> From<E> for Failure {
+    fn from(e: E) -> Self {
+        Failure::Fatal(e.into())
+    }
+}
+
+/// One request, continuing `part` if it has bytes. Ok = the server sent everything it had.
+fn fetch_once(http: &reqwest::blocking::Client, spec: &FileSpec, part: &Path, cancel: &Cancel, progress: &mut dyn FnMut(u64)) -> Result<(), Failure> {
+    let have = fs::metadata(part).map(|m| m.len()).unwrap_or(0);
+    let mut req = http.get(&spec.url);
+    if have > 0 {
+        req = req.header("Range", format!("bytes={have}-"));
+    }
+    let mut resp = req.send().map_err(|e| Failure::Retry(e.into()))?;
+    let status = resp.status();
+    if status.as_u16() == 416 {
+        // we already have everything (or the part is garbage): verify, else start over
+        if verify(part, spec).is_ok() {
+            return Ok(());
+        }
+        let _ = fs::remove_file(part);
+        return Err(Failure::Retry(anyhow::anyhow!("the partial file could not be continued")));
+    }
+    if !status.is_success() {
+        let e = anyhow::anyhow!("HTTP {status}");
+        let temporary = status.is_server_error() || matches!(status.as_u16(), 408 | 429);
+        return Err(if temporary { Failure::Retry(e) } else { Failure::Fatal(e) });
+    }
+    let resumed = status.as_u16() == 206;
+    // a server that ignored Range sends the whole file: restart from zero
+    let mut done = if resumed { have } else { 0 };
+    let mut out = if resumed { OpenOptions::new().append(true).open(part)? } else { File::create(part)? };
+    let mut buf = vec![0u8; 256 * 1024];
+    loop {
+        if cancel.is_cancelled() {
+            return Err(Failure::Fatal(anyhow::anyhow!("cancelled")));
+        }
+        let n = resp.read(&mut buf).map_err(|e| Failure::Retry(e.into()))?;
+        if n == 0 {
+            break;
+        }
+        out.write_all(&buf[..n])?;
+        done += n as u64;
+        progress(done);
+    }
+    out.flush()?;
+    if spec.size.is_some_and(|size| done < size) {
+        return Err(Failure::Retry(anyhow::anyhow!("the connection closed early")));
+    }
+    Ok(())
+}
+
+/// Downloads one file to `dest`, resuming a partial file and riding out dropped connections.
 /// `progress(bytes_done_for_this_file)`.
-fn fetch(http: &reqwest::blocking::Client, spec: &FileSpec, dest: &Path, cancel: &Cancel, progress: &mut dyn FnMut(u64)) -> Result<()> {
+fn fetch(http: &reqwest::blocking::Client, spec: &FileSpec, dest: &Path, cancel: &Cancel, backoff: Duration, progress: &mut dyn FnMut(u64)) -> Result<()> {
     if dest.exists() && verify(dest, spec).is_ok() {
         progress(fs::metadata(dest)?.len());
         return Ok(());
     }
-    let part = dest.with_extension(format!("{}.part", dest.extension().and_then(|e| e.to_str()).unwrap_or("")));
-    let mut have = fs::metadata(&part).map(|m| m.len()).unwrap_or(0);
-    for _ in 0..2 {
-        let mut req = http.get(&spec.url);
-        if have > 0 {
-            req = req.header("Range", format!("bytes={have}-"));
-        }
-        let mut resp = req.send().with_context(|| format!("downloading {}", spec.name))?;
-        let status = resp.status();
-        if status.as_u16() == 416 {
-            // we already have everything (or the part is garbage): verify, else start over
-            if verify_part(&part, spec).is_ok() {
-                break;
+    let part = part_path(dest, spec);
+    // partial files of older app versions, whose upstream version is unknown
+    let _ = fs::remove_file(dest.with_extension(format!("{}.part", dest.extension().and_then(|e| e.to_str()).unwrap_or(""))));
+    let mut best = fs::metadata(&part).map(|m| m.len()).unwrap_or(0);
+    let mut stalled = 0;
+    loop {
+        match fetch_once(http, spec, &part, cancel, progress) {
+            Ok(()) => break,
+            Err(Failure::Fatal(e)) if cancel.is_cancelled() => return Err(e),
+            Err(Failure::Fatal(e)) => bail!("download of {} failed: {e:#}", spec.name),
+            Err(Failure::Retry(e)) => {
+                let have = fs::metadata(&part).map(|m| m.len()).unwrap_or(0);
+                stalled = if have > best { 0 } else { stalled + 1 };
+                best = best.max(have);
+                log::warn!("download of {} interrupted at {have} bytes: {e:#}", spec.name);
+                if stalled >= MAX_STALLED {
+                    log::error!("giving up on {} after {stalled} attempts without progress", spec.name);
+                    bail!("The connection keeps dropping while downloading {}. Check your internet connection and try again: the download continues from where it stopped. ({e})", spec.name);
+                }
+                // 1, 2, 4, 8, 16 s; short steps so Cancel stays responsive
+                let until = std::time::Instant::now() + backoff * (1 << stalled.min(4));
+                while std::time::Instant::now() < until {
+                    if cancel.is_cancelled() {
+                        bail!("cancelled");
+                    }
+                    std::thread::sleep(Duration::from_millis(50).min(backoff));
+                }
             }
-            let _ = fs::remove_file(&part);
-            have = 0;
-            continue;
         }
-        if !status.is_success() {
-            bail!("download of {} failed: HTTP {status}", spec.name);
-        }
-        let resumed = status.as_u16() == 206;
-        if !resumed {
-            have = 0; // server ignored Range → restart from zero
-        }
-        let mut out = if resumed { OpenOptions::new().append(true).open(&part)? } else { File::create(&part)? };
-        let mut done = have;
-        let mut buf = vec![0u8; 256 * 1024];
-        loop {
-            if cancel.is_cancelled() {
-                bail!("cancelled");
-            }
-            let n = resp.read(&mut buf).with_context(|| format!("connection lost while downloading {}", spec.name))?;
-            if n == 0 {
-                break;
-            }
-            out.write_all(&buf[..n])?;
-            done += n as u64;
-            progress(done);
-        }
-        out.flush()?;
-        drop(out);
-        break;
     }
     if let Err(e) = verify_part(&part, spec) {
         let _ = fs::remove_file(&part); // corrupt: never resume from it
@@ -326,17 +384,21 @@ fn extract_archive(path: &Path, into: &Path) -> Result<()> {
 /// Installs every file of `item` into `models_dir/<id>/`. Resumable; idempotent when already
 /// installed. `progress(done_bytes, total_bytes)` where total is 0 if sizes are unknown.
 pub fn install_item(models_dir: &Path, item: &Item, cancel: &Cancel, progress: &mut dyn FnMut(u64, u64)) -> Result<PathBuf> {
+    install_with(models_dir, item, cancel, STALL_TIMEOUT, Duration::from_secs(1), progress)
+}
+
+fn install_with(models_dir: &Path, item: &Item, cancel: &Cancel, stall: Duration, backoff: Duration, progress: &mut dyn FnMut(u64, u64)) -> Result<PathBuf> {
     let dir = installed_dir(models_dir, &item.id);
     if is_installed(models_dir, &item.id) {
         return Ok(dir);
     }
     fs::create_dir_all(&dir)?;
-    let http = reqwest::blocking::Client::builder().connect_timeout(Duration::from_secs(20)).timeout(Duration::from_secs(60 * 60 * 6)).build()?;
+    let http = reqwest::blocking::Client::builder().connect_timeout(Duration::from_secs(20)).timeout(stall).build()?;
     let total = item.total_bytes();
     let mut base = 0u64;
     for spec in &item.files {
         let dest = dir.join(&spec.name);
-        fetch(&http, spec, &dest, cancel, &mut |d| progress(base + d, total))?;
+        fetch(&http, spec, &dest, cancel, backoff, &mut |d| progress(base + d, total))?;
         base += fs::metadata(&dest)?.len();
         if spec.extract {
             extract_archive(&dest, &dir)?;
@@ -399,8 +461,9 @@ mod tests {
         let t = tempfile::tempdir().unwrap();
         let dir = t.path().join("stt-a");
         fs::create_dir_all(&dir).unwrap();
-        fs::write(dir.join("m.bin.part"), &d[..200_000]).unwrap();
-        install_item(t.path(), &item("stt-a", vec![spec(&srv.base, "m.bin", &d)]), &Cancel::default(), &mut |_, _| {}).unwrap();
+        let sp = spec(&srv.base, "m.bin", &d);
+        fs::write(part_path(&dir.join("m.bin"), &sp), &d[..200_000]).unwrap();
+        install_item(t.path(), &item("stt-a", vec![sp]), &Cancel::default(), &mut |_, _| {}).unwrap();
         assert_eq!(fs::read(dir.join("m.bin")).unwrap(), d);
         assert_eq!(srv.requests()[0].range.as_deref(), Some("bytes=200000-"));
     }
@@ -413,7 +476,7 @@ mod tests {
         let t = tempfile::tempdir().unwrap();
         let dir = t.path().join("a");
         fs::create_dir_all(&dir).unwrap();
-        fs::write(dir.join("m.bin.part"), &d[..30_000]).unwrap();
+        fs::write(part_path(&dir.join("m.bin"), &spec("", "m.bin", &d)), &d[..30_000]).unwrap();
         install_item(t.path(), &item("a", vec![spec(&srv.base, "m.bin", &d)]), &Cancel::default(), &mut |_, _| {}).unwrap();
         assert_eq!(fs::read(dir.join("m.bin")).unwrap(), d, "no duplicated prefix");
     }
@@ -425,7 +488,7 @@ mod tests {
         let t = tempfile::tempdir().unwrap();
         let dir = t.path().join("a");
         fs::create_dir_all(&dir).unwrap();
-        fs::write(dir.join("m.bin.part"), &d).unwrap();
+        fs::write(part_path(&dir.join("m.bin"), &spec("", "m.bin", &d)), &d).unwrap();
         install_item(t.path(), &item("a", vec![spec(&srv.base, "m.bin", &d)]), &Cancel::default(), &mut |_, _| {}).unwrap();
         assert_eq!(fs::read(dir.join("m.bin")).unwrap(), d);
     }
@@ -440,7 +503,7 @@ mod tests {
         let e = install_item(t.path(), &item("a", vec![s]), &Cancel::default(), &mut |_, _| {}).unwrap_err().to_string();
         assert!(e.contains("integrity"), "{e}");
         assert!(!is_installed(t.path(), "a"));
-        assert!(!t.path().join("a/m.bin").exists() && !t.path().join("a/m.bin.part").exists());
+        assert!(fs::read_dir(t.path().join("a")).unwrap().next().is_none());
     }
 
     #[test]
@@ -472,11 +535,112 @@ mod tests {
         .unwrap_err()
         .to_string();
         assert_eq!(e, "cancelled");
-        assert!(t.path().join("a/m.bin.part").exists());
+        assert!(part_path(&t.path().join("a/m.bin"), &it.files[0]).exists());
         assert!(!is_installed(t.path(), "a"));
         // a fresh attempt finishes the job
         install_item(t.path(), &it, &Cancel::default(), &mut |_, _| {}).unwrap();
         assert_eq!(fs::read(t.path().join("a/m.bin")).unwrap(), d);
+    }
+
+    /// Raw server that promises the rest of the file but hangs up (or goes silent) after `chunk`
+    /// bytes per connection. Returns the base URL and the log of requested start offsets.
+    fn flaky(d: Vec<u8>, chunk: usize, silent: bool) -> (String, Arc<std::sync::Mutex<Vec<usize>>>) {
+        use std::io::{BufRead, BufReader};
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", l.local_addr().unwrap());
+        let starts = Arc::new(std::sync::Mutex::new(vec![]));
+        let log = starts.clone();
+        std::thread::spawn(move || {
+            let mut open = vec![];
+            for c in l.incoming() {
+                let mut c = c.unwrap();
+                let mut start = 0;
+                for line in BufReader::new(c.try_clone().unwrap()).lines().map_while(|l| l.ok()).take_while(|l| !l.is_empty()) {
+                    if let Some(v) = line.to_lowercase().strip_prefix("range: bytes=") {
+                        start = v.trim_end_matches('-').parse().unwrap();
+                    }
+                }
+                log.lock().unwrap().push(start);
+                let code = if start > 0 { "206 Partial Content" } else { "200 OK" };
+                let _ = write!(c, "HTTP/1.1 {code}\r\nContent-Length: {}\r\n\r\n", d.len() - start);
+                let _ = c.write_all(&d[start..(start + chunk).min(d.len())]);
+                if silent {
+                    open.push(c);
+                }
+            }
+        });
+        (base, starts)
+    }
+
+    fn install_fast(root: &Path, it: &Item) -> Result<PathBuf> {
+        install_with(root, it, &Cancel::default(), Duration::from_millis(400), Duration::from_millis(1), &mut |_, _| {})
+    }
+
+    #[test]
+    fn dropped_connections_are_resumed_until_the_file_is_complete() {
+        let d = data(1_000_000);
+        // more drops than MAX_STALLED: progress must keep it going
+        let (base, starts) = flaky(d.clone(), 100_000, false);
+        let t = tempfile::tempdir().unwrap();
+        let dir = install_fast(t.path(), &item("a", vec![spec(&base, "m.bin", &d)])).unwrap();
+        assert_eq!(fs::read(dir.join("m.bin")).unwrap(), d);
+        let starts = starts.lock().unwrap();
+        assert!(starts.len() >= 10 && starts.windows(2).all(|w| w[0] < w[1]), "each attempt continues: {starts:?}");
+    }
+
+    #[test]
+    fn a_silent_connection_counts_as_dropped() {
+        let d = data(300_000);
+        let (base, _) = flaky(d.clone(), 100_000, true);
+        let t = tempfile::tempdir().unwrap();
+        let dir = install_fast(t.path(), &item("a", vec![spec(&base, "m.bin", &d)])).unwrap();
+        assert_eq!(fs::read(dir.join("m.bin")).unwrap(), d);
+    }
+
+    #[test]
+    fn a_dead_connection_gives_up_with_a_clear_message() {
+        let d = data(1_000);
+        let (base, starts) = flaky(d.clone(), 0, false);
+        let t = tempfile::tempdir().unwrap();
+        let e = install_fast(t.path(), &item("a", vec![spec(&base, "m.bin", &d)])).unwrap_err().to_string();
+        assert!(e.contains("keeps dropping while downloading m.bin"), "{e}");
+        assert_eq!(starts.lock().unwrap().len(), MAX_STALLED as usize);
+    }
+
+    #[test]
+    fn the_stall_limit_is_not_a_limit_on_the_whole_download() {
+        // trickles for longer than the stall limit without ever pausing that long
+        let d = data(8);
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", l.local_addr().unwrap());
+        let d2 = d.clone();
+        let h = std::thread::spawn(move || {
+            let (mut c, _) = l.accept().unwrap();
+            let _ = c.read(&mut [0u8; 4096]);
+            write!(c, "HTTP/1.1 200 OK\r\nContent-Length: 8\r\n\r\n").unwrap();
+            for b in d2 {
+                c.write_all(&[b]).unwrap();
+                std::thread::sleep(Duration::from_millis(150));
+            }
+        });
+        let t = tempfile::tempdir().unwrap();
+        let dir = install_fast(t.path(), &item("a", vec![spec(&base, "m.bin", &d)])).unwrap();
+        assert_eq!(fs::read(dir.join("m.bin")).unwrap(), d);
+        h.join().unwrap();
+    }
+
+    #[test]
+    fn a_partial_file_of_another_version_is_never_resumed() {
+        let d = data(100_000);
+        let srv = serve(vec![("m.bin", d.clone())]);
+        let t = tempfile::tempdir().unwrap();
+        let dir = t.path().join("a");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("m.bin.part"), vec![9u8; 40_000]).unwrap(); // left by an older app
+        install_item(t.path(), &item("a", vec![spec(&srv.base, "m.bin", &d)]), &Cancel::default(), &mut |_, _| {}).unwrap();
+        assert_eq!(fs::read(dir.join("m.bin")).unwrap(), d);
+        assert!(srv.requests()[0].range.is_none());
+        assert!(!dir.join("m.bin.part").exists());
     }
 
     fn make_zip(entries: &[(&str, &[u8])]) -> Vec<u8> {

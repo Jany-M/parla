@@ -220,6 +220,9 @@ mod tests {
             for f in &i.files {
                 assert!(f.url.starts_with("https://"), "{}: plain http", f.name);
                 assert!(f.sha256.is_some() && f.size.is_some(), "{} must be pinned (sha256 + size)", f.name);
+                // A moving URL breaks every new install once the host replaces the file behind it.
+                let moving = ["/resolve/main/", "/releases/latest/", "k2-fsa/sherpa-onnx/releases/download/"];
+                assert!(!moving.iter().any(|m| f.url.contains(m)), "{}: URL must point at a fixed revision", f.name);
             }
         }
         assert!(m.for_slot_arch(Slot::Runtime, "windows", "x64")[0].files[0].extract, "runtime zip must be unpacked");
